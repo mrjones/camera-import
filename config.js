@@ -1,7 +1,7 @@
 // Settings for the camera import page. Nothing in here is secret.
 window.CAMERA_IMPORT_CONFIG = {
   // OAuth "Web application" client ID from Google Cloud Console (see README.md).
-  clientId: '',
+  clientId: '461173649411-5ueq2322ntit2vld9qad4coqaeim32l6.apps.googleusercontent.com',
 
   // Name of the Google Photos album the photos are collected in.
   albumTitle: 'My Camera',
