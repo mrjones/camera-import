@@ -3,6 +3,8 @@
 
 const CFG = window.CAMERA_IMPORT_CONFIG || {};
 const DEMO = new URLSearchParams(location.search).has('demo');
+// ?limit=5 saves only the 5 oldest new photos per run (for testing).
+const LIMIT = parseInt(new URLSearchParams(location.search).get('limit'), 10) || 0;
 const API = 'https://photoslibrary.googleapis.com/v1';
 const SCOPES = [
   'https://www.googleapis.com/auth/photoslibrary.appendonly',
@@ -291,7 +293,9 @@ async function run(forceNew) {
     confirmed = keys;
     if (album.productUrl) { $('album-link').href = album.productUrl; show('album-line'); }
 
-    const fresh = files.filter(f => !confirmed.has(f.key)).sort((a, b) => a.mtime - b.mtime);
+    const allFresh = files.filter(f => !confirmed.has(f.key)).sort((a, b) => a.mtime - b.mtime);
+    const fresh = LIMIT ? allFresh.slice(0, LIMIT) : allFresh;
+    const held = allFresh.length - fresh.length;
     if (!files.length) { setStatus('I couldn’t find any photos there. Did you pick the camera?'); return; }
     if (!fresh.length) { setStatus(`Nothing new. All ${plural(files.length, 'photo')} on your camera are already safe. ✓`); offerCleanup(); return; }
 
@@ -324,7 +328,8 @@ async function run(forceNew) {
 
     setStatus(failed
       ? `${plural(saved, 'photo')} saved, but ${failed} didn’t work. Press the button to try those again.`
-      : `All done! ${plural(saved, 'new photo')} saved to Google Photos. 🎉`);
+      : `All done! ${plural(saved, 'new photo')} saved to Google Photos. 🎉` +
+        (held ? ` (Test limit: ${held} more still waiting on the camera.)` : ''));
     offerCleanup();
   } catch (e) {
     console.error(e);
