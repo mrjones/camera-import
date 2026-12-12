@@ -30,6 +30,7 @@ const MAX_TILES = 120;
 const $ = id => document.getElementById(id);
 const show = (id, on = true) => { $(id).hidden = !on; };
 const fmtSize = b => b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.max(1, Math.round(b / 1e6)) + ' MB';
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
 // ---------- tiny IndexedDB key/value store (remembers the camera folder) ----------
@@ -122,18 +123,37 @@ const real = {
     } while (page);
     return gjson(`${API}/albums`, { album: { title: ALBUM_TITLE } });
   },
-  async uploadBytes(file, name) {
+  // XMLHttpRequest rather than fetch, because it reports upload progress
+  // (videos are hundreds of MB each).
+  async uploadBytes(file, name, onProgress) {
     const type = file.type || MIME[name.split('.').pop().toLowerCase()] || 'application/octet-stream';
-    const r = await gfetch(`${API}/uploads`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'X-Goog-Upload-Content-Type': type,
-        'X-Goog-Upload-Protocol': 'raw',
-      },
-      body: file,
+    const send = () => new Promise((res, rej) => {
+      const x = new XMLHttpRequest();
+      x.open('POST', `${API}/uploads`);
+      x.setRequestHeader('Authorization', 'Bearer ' + accessToken);
+      x.setRequestHeader('Content-Type', 'application/octet-stream');
+      x.setRequestHeader('X-Goog-Upload-Content-Type', type);
+      x.setRequestHeader('X-Goog-Upload-Protocol', 'raw');
+      x.upload.onprogress = e => onProgress?.(e.loaded);
+      x.onload = () => res(x);
+      x.onerror = x.onabort = x.ontimeout = () => rej(new Error('The connection dropped.'));
+      x.send(file);
     });
-    return r.text();
+    for (let attempt = 0; ; attempt++) {
+      let x;
+      try { x = await send(); }
+      catch (e) {
+        if (attempt >= 2) throw e;
+        onProgress?.(0);
+        await sleep(3000);
+        continue;
+      }
+      if (x.status === 200) return x.responseText;
+      onProgress?.(0);
+      if (x.status === 401 && attempt < 2) { await reauth(); continue; }
+      if (x.status >= 500 && attempt < 2) { await sleep(3000); continue; }
+      throw new Error(`Google said ${x.status}: ${x.responseText.slice(0, 200)}`);
+    }
   },
   // items: [{token, name, key}] -> Set of tokens Google confirmed it stored
   async createItems(albumId, items) {
@@ -156,7 +176,10 @@ const demo = {
   async whoAmI() { return { given_name: 'Demo' }; },
   async listUploadedKeys() { return this.load(); },
   async ensureAlbum() { return { id: 'demo', productUrl: 'https://photos.google.com/' }; },
-  async uploadBytes(file, name) { await new Promise(r => setTimeout(r, 120)); return 'tok:' + name; },
+  async uploadBytes(file, name, onProgress) {
+    for (let i = 1; i <= 4; i++) { await sleep(40); onProgress?.(file.size * i / 4); }
+    return 'tok:' + name;
+  },
   async createItems(albumId, items) {
     const keys = this.load();
     items.forEach(i => keys.add(i.key));
@@ -194,14 +217,15 @@ async function demoCamera() {
 }
 
 // ---------- camera ----------
-async function scan(dir, path = '', out = []) {
+async function scan(dir, onFound, path = '', out = []) {
   for await (const [name, h] of dir.entries()) {
     if (name.startsWith('.')) continue;
-    if (h.kind === 'directory') { await scan(h, path + name + '/', out); continue; }
+    if (h.kind === 'directory') { await scan(h, onFound, path + name + '/', out); continue; }
     if (!MEDIA.test(name)) continue;
     const f = await h.getFile();
     out.push({ name, path: path + name, parent: dir, handle: h, size: f.size, mtime: f.lastModified,
       key: `${name}|${f.size}|${f.lastModified}` });
+    onFound?.(out.length);
   }
   return out;
 }
@@ -288,7 +312,7 @@ async function run(forceNew) {
   $('grid').textContent = ''; show('more', false);
   try {
     setStatus('Looking at your camera…');
-    const [files, keys, album] = await Promise.all([scan(cam), backend.listUploadedKeys(), backend.ensureAlbum()]);
+    const [files, keys, album] = await Promise.all([scan(cam, n => setStatus(`Looking at your camera… ${n} found`)), backend.listUploadedKeys(), backend.ensureAlbum()]);
     camFiles = files;
     confirmed = keys;
     if (album.productUrl) { $('album-link').href = album.productUrl; show('album-line'); }
@@ -301,18 +325,28 @@ async function run(forceNew) {
 
     renderGrid(fresh);
     const bar = $('bar');
-    bar.max = fresh.length; bar.value = 0; show('bar');
-    let saved = 0, failed = 0;
-    const tick = () => { bar.value = saved + failed; setStatus(`Saving ${plural(fresh.length, 'new photo')}… ${saved} done`); };
+    const totalBytes = fresh.reduce((s, f) => s + f.size, 0);
+    bar.max = totalBytes; bar.value = 0; show('bar');
+    let saved = 0, failed = 0, doneBytes = 0;
+    const inflight = new Map();
+    const tick = () => {
+      let now = doneBytes;
+      for (const b of inflight.values()) now += b;
+      bar.value = now;
+      setStatus(`Saving ${plural(fresh.length, 'new photo')}… ${saved} done (${fmtSize(now)} of ${fmtSize(totalBytes)})`);
+    };
     tick();
 
     for (let i = 0; i < fresh.length; i += 10) {
       const ready = [];
       await pool(fresh.slice(i, i + 10), 3, async f => {
         try {
-          f.token = await backend.uploadBytes(await f.handle.getFile(), f.name);
+          f.token = await backend.uploadBytes(await f.handle.getFile(), f.name, b => { inflight.set(f, b); tick(); });
           ready.push(f);
         } catch (e) { console.error(f.path, e); fail(f); }
+        inflight.delete(f);
+        doneBytes += f.size;
+        tick();
       });
       if (ready.length) {
         let ok = new Set();
